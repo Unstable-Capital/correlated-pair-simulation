@@ -29,11 +29,10 @@ def simulate_trades(df, trading_start, trading_end, A, B, C, strategy):
     df = df.copy()
 
     # Compute rolling mean and std for the 'ratio' column using a time-based window.
-    if strategy != "percentile":
-        df['mu']    = df['ratio'].rolling(f"{A}D").mean()
-        df['sigma'] = df['ratio'].rolling(f"{A}D").std()
-    # Pre-compute rolling percentiles for the "percentile" strategy
-    else:
+    df['mu']    = df['ratio'].rolling(f"{A}D").mean()
+    df['sigma'] = df['ratio'].rolling(f"{A}D").std()
+    # Pre-compute rolling percentiles for the "percentile" strategy only
+    if strategy == "percentile":
         df['upper_pct'] = df['ratio'].rolling(f"{A}D").quantile(B / 100.0)
         df['lower_pct'] = df['ratio'].rolling(f"{A}D").quantile(C / 100.0)
 
@@ -46,11 +45,11 @@ def simulate_trades(df, trading_start, trading_end, A, B, C, strategy):
     entry_lido_price = None
 
     for current_time, row in trading_data.iterrows():
+        mu = row['mu']
+        sigma = row['sigma']
+        if pd.isna(mu) or pd.isna(sigma) or sigma == 0:
+            continue
         if strategy != "percentile":
-            mu = row['mu']
-            sigma = row['sigma']
-            if pd.isna(mu) or pd.isna(sigma) or sigma == 0:
-                continue
             # Compute thresholds using the normal percent point function.
             threshold_high = norm.ppf(B / 100.0, loc=mu, scale=sigma)
             threshold_low = norm.ppf(C / 100.0, loc=mu, scale=sigma)
