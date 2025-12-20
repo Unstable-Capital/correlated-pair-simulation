@@ -275,4 +275,5 @@ def get_proxy_implementation(web3, address):
 
 if __name__ == "__main__":
     print(f"Current hour timestamp: {get_current_hour_timestamp()}")
-    print(f"Extract gasprice test: {extract_gasprice(\"{'gasPrice': '1000000000'}\")}")
+    test_str = "{'gasPrice': '1000000000'}"
+    print(f"Extract gasprice test: {extract_gasprice(test_str)}")
