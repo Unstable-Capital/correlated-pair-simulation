@@ -6,8 +6,9 @@ Tools for discovering liquidity pools across multiple DEXes and chains.
 
 | Tool | Source | Purpose |
 |------|--------|---------|
-| `find_pools.py` | DexScreener API | Find pools across ALL DEXes (real-time) |
-| `discover_pools.py` | The Graph | Query Uniswap V3/V4 pools (for subgraph compatibility check) |
+| `dexscreener_pools.py` | DexScreener API | Find pools across ALL DEXes (real-time) |
+| `uniswap_pools.py` | The Graph | Query Uniswap V3/V4 pools (subgraphs) |
+| `multiprotocol_liquidity.py` | The Graph | Multi-protocol comparison (Uniswap/Curve/Balancer) on mainnet |
 
 ## Fetching Historical Swap Data
 
