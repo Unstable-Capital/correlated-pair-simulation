@@ -138,22 +138,38 @@ def simulate_trades(df, horizon_days, upper_pct, lower_pct, floor_bps):
         current_uniswap_price = row['uniswap_price']
         current_lido_price = row['lido_price']
 
+        # Skip if prices are invalid (NaN, zero, or infinity)
+        if pd.isna(current_uniswap_price) or current_uniswap_price == 0 or np.isinf(current_uniswap_price):
+            continue
+        if pd.isna(current_lido_price) or current_lido_price == 0 or np.isinf(current_lido_price):
+            continue
+        if pd.isna(current_signal) or np.isinf(current_signal):
+            continue
+
         # Entry signals
         if position is None:
             # Check for long signal (ratio above upper percentile)
             if current_signal > upper_threshold:
-                distance_from_mean = abs(current_signal - mu) / mu
+                distance_from_mean = abs(current_signal - mu) / mu if mu != 0 else 0
+                distance_from_threshold = abs(current_signal - upper_threshold) / upper_threshold if upper_threshold != 0 else 0
+
                 signal_entry = {
                     'time': current_time,
                     'signal_type': 'long',
+                    'trigger_reason': f'ratio {current_signal:.6f} > upper_pct {upper_threshold:.6f}',
                     'ratio': current_signal,
-                    'threshold': upper_threshold,
+                    'upper_threshold': upper_threshold,
+                    'lower_threshold': lower_threshold,
                     'mean': mu,
+                    'sigma': sigma,
                     'distance_from_mean_bps': distance_from_mean * 10000,
+                    'distance_from_threshold_bps': distance_from_threshold * 10000,
                     'floor_bps': floor_bps,
+                    'floor_check': f'{distance_from_mean * 10000:.2f} bps vs {floor_bps} bps floor',
                     'uniswap_price': current_uniswap_price,
                     'lido_price': current_lido_price,
-                    'placed': False
+                    'placed': False,
+                    'filter_reason': ''
                 }
 
                 if distance_from_mean >= floor_ratio:
@@ -163,23 +179,33 @@ def simulate_trades(df, horizon_days, upper_pct, lower_pct, floor_bps):
                     entry_signal = current_signal
                     entry_uniswap_price = current_uniswap_price
                     entry_lido_price = current_lido_price
+                else:
+                    signal_entry['filter_reason'] = f'below floor: {distance_from_mean * 10000:.2f} < {floor_bps} bps'
 
                 signals.append(signal_entry)
 
             # Check for short signal (ratio below lower percentile)
             elif current_signal < lower_threshold:
-                distance_from_mean = abs(current_signal - mu) / mu
+                distance_from_mean = abs(current_signal - mu) / mu if mu != 0 else 0
+                distance_from_threshold = abs(current_signal - lower_threshold) / lower_threshold if lower_threshold != 0 else 0
+
                 signal_entry = {
                     'time': current_time,
                     'signal_type': 'short',
+                    'trigger_reason': f'ratio {current_signal:.6f} < lower_pct {lower_threshold:.6f}',
                     'ratio': current_signal,
-                    'threshold': lower_threshold,
+                    'upper_threshold': upper_threshold,
+                    'lower_threshold': lower_threshold,
                     'mean': mu,
+                    'sigma': sigma,
                     'distance_from_mean_bps': distance_from_mean * 10000,
+                    'distance_from_threshold_bps': distance_from_threshold * 10000,
                     'floor_bps': floor_bps,
+                    'floor_check': f'{distance_from_mean * 10000:.2f} bps vs {floor_bps} bps floor',
                     'uniswap_price': current_uniswap_price,
                     'lido_price': current_lido_price,
-                    'placed': False
+                    'placed': False,
+                    'filter_reason': ''
                 }
 
                 if distance_from_mean >= floor_ratio:
@@ -189,26 +215,32 @@ def simulate_trades(df, horizon_days, upper_pct, lower_pct, floor_bps):
                     entry_signal = current_signal
                     entry_uniswap_price = current_uniswap_price
                     entry_lido_price = current_lido_price
+                else:
+                    signal_entry['filter_reason'] = f'below floor: {distance_from_mean * 10000:.2f} < {floor_bps} bps'
 
                 signals.append(signal_entry)
 
         else:
             # Exit signals - revert to mean
             should_exit = False
+            price_return = 0
 
             if position == 'long' and current_signal <= mu:
                 should_exit = True
                 # For long: we bought wstETH when ratio was high (wstETH cheap)
                 # P&L is based on uniswap price change
-                # When ratio > 1, wstETH is trading below lido value
-                # We profit when uniswap price increases relative to entry
-                price_return = (current_uniswap_price - entry_uniswap_price) / entry_uniswap_price
+                if entry_uniswap_price and entry_uniswap_price != 0:
+                    price_return = (current_uniswap_price - entry_uniswap_price) / entry_uniswap_price
+                else:
+                    price_return = 0
 
             elif position == 'short' and current_signal >= mu:
                 should_exit = True
                 # For short: we sold wstETH when ratio was low (wstETH expensive)
-                # We profit when uniswap price decreases relative to entry
-                price_return = (entry_uniswap_price - current_uniswap_price) / entry_uniswap_price
+                if entry_uniswap_price and entry_uniswap_price != 0:
+                    price_return = (entry_uniswap_price - current_uniswap_price) / entry_uniswap_price
+                else:
+                    price_return = 0
 
             if should_exit:
                 exit_time = current_time
@@ -217,15 +249,21 @@ def simulate_trades(df, horizon_days, upper_pct, lower_pct, floor_bps):
                 trade = {
                     'buy_time': entry_time,
                     'sell_time': exit_time,
-                    'holding_period': holding_minutes,
+                    'holding_period_minutes': holding_minutes,
+                    'holding_period_hours': holding_minutes / 60.0,
                     'trade_type': position,
                     'entry_ratio': entry_signal,
                     'exit_ratio': current_signal,
+                    'ratio_change': current_signal - entry_signal,
+                    'ratio_change_bps': (current_signal - entry_signal) * 10000,
                     'entry_uniswap_price': entry_uniswap_price,
                     'exit_uniswap_price': current_uniswap_price,
+                    'price_change': current_uniswap_price - entry_uniswap_price,
+                    'price_change_pct': ((current_uniswap_price - entry_uniswap_price) / entry_uniswap_price * 100) if entry_uniswap_price else 0,
                     'entry_lido_price': entry_lido_price,
                     'exit_lido_price': current_lido_price,
                     'trade_percentage_return': price_return * 100,
+                    'trade_result': 'WIN' if price_return > 0 else 'LOSS',
                     'horizon_days': horizon_days,
                     'upper_pct': upper_pct,
                     'lower_pct': lower_pct,
@@ -254,30 +292,120 @@ def compute_monthly_apy(trades):
 
     monthly_apy = {}
     for year_month, data in monthly_stats.items():
-        returns = data['returns']
+        returns = [r for r in data['returns'] if not np.isnan(r)]  # Filter out NaN returns
         num_trades = len(returns)
+        trades_list = [t for t in data['trades'] if not np.isnan(t['trade_percentage_return'])]
 
         if num_trades > 0:
-            avg_return_pct = np.mean(returns)
+            avg_return_pct = np.nanmean(returns)
+            total_return_pct = np.nansum(returns)
             # Annualize: assume we could do this many trades per month * 12
             trades_per_month = num_trades
             annualized_return = avg_return_pct * trades_per_month * 12
+
+            # Count wins/losses
+            wins = sum(1 for r in returns if r > 0)
+            losses = sum(1 for r in returns if r <= 0)
+
+            # Long vs short breakdown
+            long_trades = [t for t in trades_list if t['trade_type'] == 'long']
+            short_trades = [t for t in trades_list if t['trade_type'] == 'short']
+
+            long_returns = [t['trade_percentage_return'] for t in long_trades if not np.isnan(t['trade_percentage_return'])]
+            short_returns = [t['trade_percentage_return'] for t in short_trades if not np.isnan(t['trade_percentage_return'])]
 
             monthly_apy[year_month] = {
                 'year': year_month[0],
                 'month': year_month[1],
                 'num_trades': num_trades,
+                'num_long': len(long_trades),
+                'num_short': len(short_trades),
+                'wins': wins,
+                'losses': losses,
+                'hit_rate_pct': (wins / num_trades * 100) if num_trades > 0 else 0,
                 'avg_return_pct': avg_return_pct,
-                'total_return_pct': sum(returns),
+                'total_return_pct': total_return_pct,
+                'max_return_pct': max(returns) if returns else 0,
+                'min_return_pct': min(returns) if returns else 0,
                 'annualized_return_pct': annualized_return,
-                'hit_rate': np.mean([1 if r > 0 else 0 for r in returns]) * 100,
-                'avg_holding_minutes': np.mean([t['holding_period'] for t in data['trades']])
+                'avg_holding_minutes': np.nanmean([t['holding_period_minutes'] for t in trades_list]) if trades_list else 0,
+                'avg_holding_hours': np.nanmean([t['holding_period_hours'] for t in trades_list]) if trades_list else 0,
+                'long_return_pct': np.nanmean(long_returns) if long_returns else 0,
+                'short_return_pct': np.nanmean(short_returns) if short_returns else 0,
             }
 
     return monthly_apy
 
 
-def run_simulation(input_file, horizon_days, upper_pct, lower_pct, floor_bps, output_dir="."):
+def print_detailed_summary(trades, signals, monthly_apy, horizon_days, upper_pct, lower_pct, floor_bps):
+    """Print detailed summary of simulation results."""
+    print("\n" + "="*80)
+    print(f"DETAILED SIMULATION SUMMARY")
+    print(f"Parameters: horizon={horizon_days}d, percentiles={upper_pct}/{lower_pct}, floor={floor_bps}bps")
+    print("="*80)
+
+    # Signal summary
+    total_signals = len(signals)
+    placed_signals = sum(1 for s in signals if s['placed'])
+    filtered_signals = total_signals - placed_signals
+    long_signals = sum(1 for s in signals if s['signal_type'] == 'long')
+    short_signals = sum(1 for s in signals if s['signal_type'] == 'short')
+
+    print(f"\n--- SIGNAL SUMMARY ---")
+    print(f"Total signals triggered: {total_signals}")
+    print(f"  - Long signals: {long_signals}")
+    print(f"  - Short signals: {short_signals}")
+    print(f"Signals placed (passed floor): {placed_signals} ({placed_signals/total_signals*100:.1f}%)" if total_signals > 0 else "No signals")
+    print(f"Signals filtered (below floor): {filtered_signals} ({filtered_signals/total_signals*100:.1f}%)" if total_signals > 0 else "")
+
+    # Trade summary
+    if trades:
+        # Filter out trades with NaN returns
+        valid_trades = [t for t in trades if not np.isnan(t['trade_percentage_return'])]
+
+        print(f"\n--- TRADE SUMMARY ---")
+        print(f"Total trades executed: {len(trades)} ({len(trades) - len(valid_trades)} with invalid data)")
+        long_trades = [t for t in valid_trades if t['trade_type'] == 'long']
+        short_trades = [t for t in valid_trades if t['trade_type'] == 'short']
+        print(f"  - Long trades: {len(long_trades)}")
+        print(f"  - Short trades: {len(short_trades)}")
+
+        wins = sum(1 for t in valid_trades if t['trade_percentage_return'] > 0)
+        losses = len(valid_trades) - wins
+        print(f"Wins: {wins}, Losses: {losses}, Hit Rate: {wins/len(valid_trades)*100:.1f}%" if valid_trades else "No valid trades")
+
+        if valid_trades:
+            avg_return = np.nanmean([t['trade_percentage_return'] for t in valid_trades])
+            total_return = np.nansum([t['trade_percentage_return'] for t in valid_trades])
+            print(f"Avg return per trade: {avg_return:.4f}%")
+            print(f"Total cumulative return: {total_return:.4f}%")
+
+            avg_holding = np.nanmean([t['holding_period_hours'] for t in valid_trades])
+            print(f"Avg holding period: {avg_holding:.1f} hours")
+
+    # Monthly breakdown
+    if monthly_apy:
+        print(f"\n--- MONTHLY BREAKDOWN ---")
+        print(f"{'Year-Month':<12} {'Trades':>7} {'Long':>5} {'Short':>6} {'Wins':>5} {'Hit%':>6} {'Avg Ret%':>9} {'Total Ret%':>11} {'Ann Ret%':>10}")
+        print("-" * 85)
+
+        sorted_months = sorted(monthly_apy.keys())
+        for ym in sorted_months:
+            m = monthly_apy[ym]
+            print(f"{m['year']}-{m['month']:02d}      {m['num_trades']:>7} {m['num_long']:>5} {m['num_short']:>6} {m['wins']:>5} {m['hit_rate_pct']:>5.1f}% {m['avg_return_pct']:>8.4f}% {m['total_return_pct']:>10.4f}% {m['annualized_return_pct']:>9.2f}%")
+
+        # Totals
+        total_trades = sum(m['num_trades'] for m in monthly_apy.values())
+        total_wins = sum(m['wins'] for m in monthly_apy.values())
+        total_ret = sum(m['total_return_pct'] for m in monthly_apy.values())
+        avg_ann_ret = np.mean([m['annualized_return_pct'] for m in monthly_apy.values()])
+        print("-" * 85)
+        print(f"{'TOTAL':<12} {total_trades:>7} {'-':>5} {'-':>6} {total_wins:>5} {total_wins/total_trades*100 if total_trades else 0:>5.1f}% {'-':>9} {total_ret:>10.4f}% {avg_ann_ret:>9.2f}%")
+
+    print("\n" + "="*80)
+
+
+def run_simulation(input_file, horizon_days, upper_pct, lower_pct, floor_bps, output_dir=".", verbose=True):
     """
     Run a single simulation with the given parameters over all available data.
 
@@ -288,6 +416,7 @@ def run_simulation(input_file, horizon_days, upper_pct, lower_pct, floor_bps, ou
         lower_pct: Lower percentile threshold (e.g., 10, 5, 2)
         floor_bps: Minimum distance from mean in bps (10, 15, 20)
         output_dir: Output directory for results
+        verbose: Print detailed output
 
     Returns:
         trades: List of executed trades
@@ -308,13 +437,17 @@ def run_simulation(input_file, horizon_days, upper_pct, lower_pct, floor_bps, ou
     # Compute statistics
     trading_period_minutes = (df.index.max() - df.index.min()).total_seconds() / 60.0
     stats = print_trade_statistics(
-        [{'trade percentage return': t['trade_percentage_return'], 'holding period': t['holding_period']}
+        [{'trade percentage return': t['trade_percentage_return'], 'holding period': t['holding_period_minutes']}
          for t in trades],
         trading_period_minutes
     )
 
     # Compute monthly APY
     monthly_apy = compute_monthly_apy(trades)
+
+    # Print detailed summary
+    if verbose:
+        print_detailed_summary(trades, signals, monthly_apy, horizon_days, upper_pct, lower_pct, floor_bps)
 
     # Prepare output file names
     base_name = f"simulation_horizon{horizon_days}_upper{upper_pct}_lower{lower_pct}_floor{floor_bps}"
@@ -327,13 +460,15 @@ def run_simulation(input_file, horizon_days, upper_pct, lower_pct, floor_bps, ou
     if trades:
         trades_df = pd.DataFrame(trades)
         trades_df.to_csv(trades_file, index=False)
-        print(f"Saved {len(trades)} trades to {trades_file}")
+        print(f"\nSaved {len(trades)} trades to {trades_file}")
 
         # Append statistics
         with open(trades_file, 'a') as f:
-            f.write("\n\n")
+            f.write("\n\n# Summary Statistics\n")
             for key, value in stats.items():
-                f.write(f"{key},{value}\n")
+                f.write(f"# {key}: {value}\n")
+    else:
+        print(f"\nNo trades to save")
 
     # Save signals
     if signals:
@@ -365,7 +500,7 @@ def run_simulation(input_file, horizon_days, upper_pct, lower_pct, floor_bps, ou
             'buy ratio': t['entry_ratio'],
             'sell ratio': t['exit_ratio'],
             'trade percentage return': t['trade_percentage_return'],
-            'holding period': t['holding_period']
+            'holding period': t['holding_period_minutes']
         })
 
     plot_trading_signals(
@@ -392,16 +527,17 @@ def run_full_simulation(input_file, output_dir="."):
     floor_values = [10, 15, 20]
 
     all_results = []
+    all_monthly = []
 
     for horizon_days in horizon_values:
         for upper_pct, lower_pct in percentile_pairs:
             for floor_bps in floor_values:
-                print(f"\n{'='*60}")
+                print(f"\n{'='*80}")
                 print(f"Running: horizon={horizon_days}d, percentiles={upper_pct}/{lower_pct}, floor={floor_bps}bps")
-                print('='*60)
+                print('='*80)
 
                 trades, signals, monthly_apy, stats = run_simulation(
-                    input_file, horizon_days, upper_pct, lower_pct, floor_bps, output_dir
+                    input_file, horizon_days, upper_pct, lower_pct, floor_bps, output_dir, verbose=True
                 )
 
                 result = {
@@ -416,11 +552,28 @@ def run_full_simulation(input_file, output_dir="."):
                 }
                 all_results.append(result)
 
+                # Collect monthly data with parameters
+                for ym, m in monthly_apy.items():
+                    m_copy = m.copy()
+                    m_copy['horizon_days'] = horizon_days
+                    m_copy['upper_pct'] = upper_pct
+                    m_copy['lower_pct'] = lower_pct
+                    m_copy['floor_bps'] = floor_bps
+                    all_monthly.append(m_copy)
+
     # Save summary
     summary_df = pd.DataFrame(all_results)
     summary_file = os.path.join(output_dir, "simulation_summary.csv")
     summary_df.to_csv(summary_file, index=False)
     print(f"\nSaved summary to {summary_file}")
+
+    # Save consolidated monthly data
+    if all_monthly:
+        monthly_df = pd.DataFrame(all_monthly)
+        monthly_df.sort_values(['horizon_days', 'upper_pct', 'lower_pct', 'floor_bps', 'year', 'month'], inplace=True)
+        monthly_file = os.path.join(output_dir, "monthly_summary_all.csv")
+        monthly_df.to_csv(monthly_file, index=False)
+        print(f"Saved consolidated monthly data to {monthly_file}")
 
     return all_results
 
