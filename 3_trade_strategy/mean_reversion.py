@@ -23,14 +23,23 @@ from collections import defaultdict
 from utils import print_trade_statistics, plot_trading_signals, save_trades_with_stats
 
 
-def load_data(file_path):
+def load_data(file_path, start_date=None):
     """
     Load minute-level CSV and prepare for simulation.
+
+    Args:
+        file_path: Path to CSV file
+        start_date: Optional start date to filter data (format: YYYY-MM-DD)
     """
     df = pd.read_csv(file_path)
     df['datetime'] = pd.to_datetime(df['timestamp'], unit='s')
     df.sort_values('datetime', inplace=True)
     df.set_index('datetime', inplace=True)
+
+    # Filter by start date if provided
+    if start_date:
+        df = df[df.index >= start_date]
+        print(f"Filtered data from {start_date}")
 
     # Signal is the ratio (removes drift from lido staking rewards)
     df['signal'] = df['lido_price'] / df['uniswap_price']
@@ -63,7 +72,8 @@ def compute_rolling_percentiles_with_outlier_removal(df, horizon_days, upper_pct
         n_std: Number of standard deviations for outlier removal
 
     Returns:
-        DataFrame with added columns: mu, sigma, upper_pct, lower_pct
+        DataFrame with added columns: mu, sigma, upper_pct, lower_pct, volatility, signal_percentile,
+        volatility_1y, volatility_1y_percentile
     """
     df = df.copy()
     window = f"{horizon_days}D"
@@ -87,6 +97,44 @@ def compute_rolling_percentiles_with_outlier_removal(df, horizon_days, upper_pct
     df['sigma'] = signal_cleaned.rolling(window, min_periods=1).std()
     df['upper_pct'] = signal_cleaned.rolling(window, min_periods=1).quantile(upper_pct / 100.0)
     df['lower_pct'] = signal_cleaned.rolling(window, min_periods=1).quantile(lower_pct / 100.0)
+
+    # Volatility: rolling std of signal over horizon (annualized by multiplying by sqrt of periods per year)
+    # For now, just use the raw rolling std as a volatility measure
+    df['volatility'] = df['signal'].rolling(window, min_periods=1).std()
+
+    # 1-year volatility: rolling std over 365 days
+    df['volatility_1y'] = df['signal'].rolling('365D', min_periods=1).std()
+
+    # Compute rolling percentile rank of current signal value
+    # This gives us the percentile of the current signal within its rolling window
+    def rolling_percentile_rank(series, window_days):
+        """Compute what percentile the current value is within the rolling window."""
+        result = []
+        for i in range(len(series)):
+            current_val = series.iloc[i]
+            if pd.isna(current_val):
+                result.append(np.nan)
+                continue
+            # Get window data
+            current_time = series.index[i]
+            window_start = current_time - pd.Timedelta(days=window_days)
+            window_data = series[(series.index >= window_start) & (series.index <= current_time)]
+            window_data = window_data.dropna()
+            if len(window_data) < 2:
+                result.append(50.0)  # Default to median if insufficient data
+            else:
+                # Percentile rank: what percent of values are <= current value
+                pct_rank = (window_data <= current_val).sum() / len(window_data) * 100
+                result.append(pct_rank)
+        return pd.Series(result, index=series.index)
+
+    df['signal_percentile'] = rolling_percentile_rank(df['signal'], horizon_days)
+
+    # Also compute bps diff from mean for each row
+    df['bps_diff_from_mean'] = ((df['signal'] - df['mu']) / df['mu']).abs() * 10000
+
+    # Compute 1-year volatility percentile (what percentile is current volatility within past year)
+    df['volatility_1y_percentile'] = rolling_percentile_rank(df['volatility_1y'], 365)
 
     return df
 
@@ -120,6 +168,10 @@ def simulate_trades(df, horizon_days, upper_pct, lower_pct, floor_bps):
     entry_signal = None
     entry_uniswap_price = None
     entry_lido_price = None
+    entry_signal_percentile = None
+    entry_bps_diff = None
+    entry_volatility = None
+    entry_mu = None
 
     floor_ratio = floor_bps / 10000.0  # Convert bps to ratio
 
@@ -179,6 +231,10 @@ def simulate_trades(df, horizon_days, upper_pct, lower_pct, floor_bps):
                     entry_signal = current_signal
                     entry_uniswap_price = current_uniswap_price
                     entry_lido_price = current_lido_price
+                    entry_signal_percentile = row.get('signal_percentile', np.nan)
+                    entry_bps_diff = distance_from_mean * 10000
+                    entry_volatility = row.get('volatility', np.nan)
+                    entry_mu = mu
                 else:
                     signal_entry['filter_reason'] = f'below floor: {distance_from_mean * 10000:.2f} < {floor_bps} bps'
 
@@ -215,6 +271,10 @@ def simulate_trades(df, horizon_days, upper_pct, lower_pct, floor_bps):
                     entry_signal = current_signal
                     entry_uniswap_price = current_uniswap_price
                     entry_lido_price = current_lido_price
+                    entry_signal_percentile = row.get('signal_percentile', np.nan)
+                    entry_bps_diff = distance_from_mean * 10000
+                    entry_volatility = row.get('volatility', np.nan)
+                    entry_mu = mu
                 else:
                     signal_entry['filter_reason'] = f'below floor: {distance_from_mean * 10000:.2f} < {floor_bps} bps'
 
@@ -246,16 +306,37 @@ def simulate_trades(df, horizon_days, upper_pct, lower_pct, floor_bps):
                 exit_time = current_time
                 holding_minutes = (exit_time - entry_time).total_seconds() / 60.0
 
+                # Compute exit signal percentile and bps diff
+                exit_signal_percentile = row.get('signal_percentile', np.nan)
+                exit_bps_diff = abs(current_signal - mu) / mu * 10000 if mu != 0 else 0
+                exit_volatility = row.get('volatility', np.nan)
+
                 trade = {
                     'buy_time': entry_time,
                     'sell_time': exit_time,
                     'holding_period_minutes': holding_minutes,
                     'holding_period_hours': holding_minutes / 60.0,
                     'trade_type': position,
+                    # Signal/ratio data
                     'entry_ratio': entry_signal,
                     'exit_ratio': current_signal,
                     'ratio_change': current_signal - entry_signal,
                     'ratio_change_bps': (current_signal - entry_signal) * 10000,
+                    # Percentiles
+                    'entry_signal_percentile': entry_signal_percentile,
+                    'exit_signal_percentile': exit_signal_percentile,
+                    # BPS diff from mean
+                    'entry_bps_diff': entry_bps_diff,
+                    'exit_bps_diff': exit_bps_diff,
+                    # Actual realized return in bps
+                    'realized_bps_return': price_return * 10000,
+                    # Volatility at entry and exit
+                    'entry_volatility': entry_volatility,
+                    'exit_volatility': exit_volatility,
+                    # Mean at entry and exit
+                    'entry_mean': entry_mu,
+                    'exit_mean': mu,
+                    # Price data
                     'entry_uniswap_price': entry_uniswap_price,
                     'exit_uniswap_price': current_uniswap_price,
                     'price_change': current_uniswap_price - entry_uniswap_price,
@@ -264,6 +345,7 @@ def simulate_trades(df, horizon_days, upper_pct, lower_pct, floor_bps):
                     'exit_lido_price': current_lido_price,
                     'trade_percentage_return': price_return * 100,
                     'trade_result': 'WIN' if price_return > 0 else 'LOSS',
+                    # Parameters
                     'horizon_days': horizon_days,
                     'upper_pct': upper_pct,
                     'lower_pct': lower_pct,
@@ -273,6 +355,195 @@ def simulate_trades(df, horizon_days, upper_pct, lower_pct, floor_bps):
                 position = None
 
     return trades, signals, df
+
+
+def analyze_signal_periods(df, upper_pct_col='upper_pct', lower_pct_col='lower_pct'):
+    """
+    Analyze periods when the signal is "inside" or "outside" a signal threshold.
+
+    "Inside signal" = when signal > upper_pct (long signal) OR signal < lower_pct (short signal)
+    "Outside signal" = when signal is between lower_pct and upper_pct (no signal)
+
+    For each period range, computes:
+    - num_periods: number of periods in the signal state
+    - entry_bps_diff: bps diff from mean at entry (first period)
+    - max_bps_diff, min_bps_diff, median_bps_diff: during the period
+    - entry_percentile, max_percentile, min_percentile, median_percentile: signal percentiles
+    - entry_volatility: volatility at start of period
+
+    Returns:
+        inside_periods: List of dicts for "inside signal" periods
+        outside_periods: List of dicts for "outside signal" periods
+    """
+    inside_periods = []
+    outside_periods = []
+
+    # Track current state
+    current_state = None  # 'long', 'short', or 'outside'
+    period_start = None
+    period_data = []
+
+    for i, (current_time, row) in enumerate(df.iterrows()):
+        signal = row['signal']
+        upper_threshold = row[upper_pct_col]
+        lower_threshold = row[lower_pct_col]
+        mu = row['mu']
+        bps_diff = row.get('bps_diff_from_mean', np.nan)
+        signal_percentile = row.get('signal_percentile', np.nan)
+        volatility = row.get('volatility', np.nan)
+        volatility_1y = row.get('volatility_1y', np.nan)
+        volatility_1y_percentile = row.get('volatility_1y_percentile', np.nan)
+
+        # Skip if thresholds not available
+        if pd.isna(upper_threshold) or pd.isna(lower_threshold) or pd.isna(signal):
+            continue
+
+        # Determine current signal state
+        if signal > upper_threshold:
+            new_state = 'long'
+        elif signal < lower_threshold:
+            new_state = 'short'
+        else:
+            new_state = 'outside'
+
+        # Check for state transition
+        if current_state is None:
+            # First valid period
+            current_state = new_state
+            period_start = current_time
+            period_data = [{
+                'time': current_time,
+                'bps_diff': bps_diff,
+                'percentile': signal_percentile,
+                'volatility': volatility,
+                'volatility_1y': volatility_1y,
+                'volatility_1y_percentile': volatility_1y_percentile,
+                'signal': signal,
+                'mu': mu
+            }]
+        elif new_state != current_state:
+            # State transition - save the previous period
+            if period_data:
+                period_record = _compute_period_stats(
+                    period_start,
+                    period_data[-1]['time'],
+                    current_state,
+                    period_data
+                )
+
+                if current_state in ['long', 'short']:
+                    inside_periods.append(period_record)
+                else:
+                    outside_periods.append(period_record)
+
+            # Start new period
+            current_state = new_state
+            period_start = current_time
+            period_data = [{
+                'time': current_time,
+                'bps_diff': bps_diff,
+                'percentile': signal_percentile,
+                'volatility': volatility,
+                'volatility_1y': volatility_1y,
+                'volatility_1y_percentile': volatility_1y_percentile,
+                'signal': signal,
+                'mu': mu
+            }]
+        else:
+            # Same state - accumulate data
+            period_data.append({
+                'time': current_time,
+                'bps_diff': bps_diff,
+                'percentile': signal_percentile,
+                'volatility': volatility,
+                'volatility_1y': volatility_1y,
+                'volatility_1y_percentile': volatility_1y_percentile,
+                'signal': signal,
+                'mu': mu
+            })
+
+    # Don't forget the last period
+    if period_data:
+        period_record = _compute_period_stats(
+            period_start,
+            period_data[-1]['time'],
+            current_state,
+            period_data
+        )
+        if current_state in ['long', 'short']:
+            inside_periods.append(period_record)
+        else:
+            outside_periods.append(period_record)
+
+    return inside_periods, outside_periods
+
+
+def _compute_period_stats(start_time, end_time, signal_type, period_data):
+    """Compute statistics for a signal period.
+
+    For percentiles: we report the percentile AT THE SAME PERIOD as the max/min/median bps diff,
+    not the max/min/median of percentile values themselves.
+    """
+    # Filter valid data points (non-NaN bps_diff)
+    valid_data = [p for p in period_data if not pd.isna(p['bps_diff'])]
+
+    if not valid_data:
+        return {
+            'start_time': start_time,
+            'end_time': end_time,
+            'duration_minutes': (end_time - start_time).total_seconds() / 60.0,
+            'signal_type': signal_type,
+            'num_periods': len(period_data),
+            'entry_bps_diff': np.nan, 'max_bps_diff': np.nan, 'min_bps_diff': np.nan,
+            'median_bps_diff': np.nan, 'mean_bps_diff': np.nan,
+            'entry_percentile': np.nan, 'max_bps_percentile': np.nan,
+            'min_bps_percentile': np.nan, 'median_bps_percentile': np.nan,
+            'entry_volatility': np.nan, 'exit_volatility': np.nan,
+            'entry_volatility_1y': np.nan, 'entry_volatility_1y_percentile': np.nan,
+            'entry_signal': np.nan, 'exit_signal': np.nan,
+            'entry_mean': np.nan, 'exit_mean': np.nan,
+        }
+
+    bps_diffs = [p['bps_diff'] for p in valid_data]
+
+    # Find indices for max, min, and median bps_diff
+    max_idx = np.argmax(bps_diffs)
+    min_idx = np.argmin(bps_diffs)
+
+    # For median, find the period closest to median value
+    median_bps = np.median(bps_diffs)
+    median_idx = np.argmin([abs(b - median_bps) for b in bps_diffs])
+
+    record = {
+        'start_time': start_time,
+        'end_time': end_time,
+        'duration_minutes': (end_time - start_time).total_seconds() / 60.0,
+        'signal_type': signal_type,
+        'num_periods': len(period_data),
+        # BPS diff stats
+        'entry_bps_diff': period_data[0]['bps_diff'] if period_data else np.nan,
+        'max_bps_diff': valid_data[max_idx]['bps_diff'],
+        'min_bps_diff': valid_data[min_idx]['bps_diff'],
+        'median_bps_diff': median_bps,
+        'mean_bps_diff': np.mean(bps_diffs),
+        # Percentile at the SAME PERIOD as the corresponding bps_diff
+        'entry_percentile': period_data[0]['percentile'] if period_data else np.nan,
+        'max_bps_percentile': valid_data[max_idx]['percentile'],  # percentile when bps was at max
+        'min_bps_percentile': valid_data[min_idx]['percentile'],  # percentile when bps was at min
+        'median_bps_percentile': valid_data[median_idx]['percentile'],  # percentile when bps was at median
+        # Volatility at entry (horizon-based)
+        'entry_volatility': period_data[0]['volatility'] if period_data else np.nan,
+        'exit_volatility': period_data[-1]['volatility'] if period_data else np.nan,
+        # 1-year volatility at entry
+        'entry_volatility_1y': period_data[0].get('volatility_1y', np.nan) if period_data else np.nan,
+        'entry_volatility_1y_percentile': period_data[0].get('volatility_1y_percentile', np.nan) if period_data else np.nan,
+        # Entry/exit signal values
+        'entry_signal': period_data[0]['signal'] if period_data else np.nan,
+        'exit_signal': period_data[-1]['signal'] if period_data else np.nan,
+        'entry_mean': period_data[0]['mu'] if period_data else np.nan,
+        'exit_mean': period_data[-1]['mu'] if period_data else np.nan,
+    }
+    return record
 
 
 def compute_monthly_apy(trades):
@@ -405,7 +676,7 @@ def print_detailed_summary(trades, signals, monthly_apy, horizon_days, upper_pct
     print("\n" + "="*80)
 
 
-def run_simulation(input_file, horizon_days, upper_pct, lower_pct, floor_bps, output_dir=".", verbose=True):
+def run_simulation(input_file, horizon_days, upper_pct, lower_pct, floor_bps, output_dir=".", verbose=True, start_date=None):
     """
     Run a single simulation with the given parameters over all available data.
 
@@ -417,6 +688,7 @@ def run_simulation(input_file, horizon_days, upper_pct, lower_pct, floor_bps, ou
         floor_bps: Minimum distance from mean in bps (10, 15, 20)
         output_dir: Output directory for results
         verbose: Print detailed output
+        start_date: Optional start date to filter data (format: YYYY-MM-DD)
 
     Returns:
         trades: List of executed trades
@@ -425,7 +697,7 @@ def run_simulation(input_file, horizon_days, upper_pct, lower_pct, floor_bps, ou
         stats: Overall statistics
     """
     # Load data
-    df = load_data(input_file)
+    df = load_data(input_file, start_date)
     print(f"Loaded {len(df)} records from {df.index.min()} to {df.index.max()}")
 
     # Compute rolling percentiles with outlier removal
@@ -484,6 +756,23 @@ def run_simulation(input_file, horizon_days, upper_pct, lower_pct, floor_bps, ou
         monthly_df.to_csv(monthly_file, index=False)
         print(f"Saved monthly APY to {monthly_file}")
 
+    # Analyze signal periods (inside/outside signal ranges)
+    inside_periods, outside_periods = analyze_signal_periods(trading_data)
+
+    # Save signal period analysis
+    inside_file = os.path.join(output_dir, base_name + "_inside_signal_periods.csv")
+    outside_file = os.path.join(output_dir, base_name + "_outside_signal_periods.csv")
+
+    if inside_periods:
+        inside_df = pd.DataFrame(inside_periods)
+        inside_df.to_csv(inside_file, index=False)
+        print(f"Saved {len(inside_periods)} 'inside signal' periods to {inside_file}")
+
+    if outside_periods:
+        outside_df = pd.DataFrame(outside_periods)
+        outside_df.to_csv(outside_file, index=False)
+        print(f"Saved {len(outside_periods)} 'outside signal' periods to {outside_file}")
+
     # Create plot
     class Args:
         pass
@@ -513,7 +802,7 @@ def run_simulation(input_file, horizon_days, upper_pct, lower_pct, floor_bps, ou
     return trades, signals, monthly_apy, stats
 
 
-def run_full_simulation(input_file, output_dir="."):
+def run_full_simulation(input_file, output_dir=".", start_date=None):
     """
     Run simulation over all parameter combinations:
     - horizon_days (time horizon): 7, 14, 30 days
@@ -537,7 +826,7 @@ def run_full_simulation(input_file, output_dir="."):
                 print('='*80)
 
                 trades, signals, monthly_apy, stats = run_simulation(
-                    input_file, horizon_days, upper_pct, lower_pct, floor_bps, output_dir, verbose=True
+                    input_file, horizon_days, upper_pct, lower_pct, floor_bps, output_dir, verbose=True, start_date=start_date
                 )
 
                 result = {
@@ -592,6 +881,9 @@ Examples:
 
   # Run all parameter combinations
   python mean_reversion.py --input data.csv --run_all
+
+  # Filter early data with quality issues
+  python mean_reversion.py --input data.csv --run_all --start_date 2023-06-01
         """
     )
     parser.add_argument("--input", type=str, required=True,
@@ -606,6 +898,8 @@ Examples:
                         help="Minimum distance from mean in basis points to place trade (10, 15, or 20)")
     parser.add_argument("--output_dir", type=str, default=".",
                         help="Output directory for results")
+    parser.add_argument("--start_date", type=str, default=None,
+                        help="Start date for simulation (format: YYYY-MM-DD). Use to filter early data with quality issues.")
     parser.add_argument("--run_all", action="store_true",
                         help="Run all parameter combinations (overrides individual params)")
     args = parser.parse_args()
@@ -613,6 +907,6 @@ Examples:
     os.makedirs(args.output_dir, exist_ok=True)
 
     if args.run_all:
-        run_full_simulation(args.input, args.output_dir)
+        run_full_simulation(args.input, args.output_dir, args.start_date)
     else:
-        run_simulation(args.input, args.horizon, args.upper_pct, args.lower_pct, args.floor_bps, args.output_dir)
+        run_simulation(args.input, args.horizon, args.upper_pct, args.lower_pct, args.floor_bps, args.output_dir, start_date=args.start_date)

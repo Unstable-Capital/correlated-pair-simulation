@@ -3,6 +3,9 @@
 Aggregate raw swap/transfer data to interval-level (default: 1 minute).
 Handles both Uniswap-only data and Uniswap+Lido combined data.
 Supports variable interval lengths for chains with different trading frequencies.
+
+Price calculation uses sqrtPriceX96 (mid price) from Uniswap V3 pool state,
+which is more accurate than VWAP from swap amounts.
 """
 import argparse
 import sys
@@ -11,20 +14,62 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import pandas as pd
 import numpy as np
+from decimal import Decimal, getcontext
 
 from utils import extract_gasprice
 
+# Set high precision for sqrtPriceX96 calculations
+getcontext().prec = 50
 
-def process_uniswap(file_path, price_formula="amount0/amount1", interval_minutes=1):
+
+def sqrt_price_x96_to_price(sqrt_price_x96, invert=True):
+    """
+    Convert sqrtPriceX96 to actual price.
+
+    sqrtPriceX96 = sqrt(price) * 2^96
+    price = (sqrtPriceX96 / 2^96)^2 = sqrtPriceX96^2 / 2^192
+
+    For Uniswap V3:
+    - price = token1/token0
+
+    For wstETH/ETH pool (token0=wstETH, token1=ETH):
+    - raw price = ETH/wstETH
+    - inverted = wstETH/ETH (what we want for signal calculation)
+
+    Args:
+        sqrt_price_x96: The sqrtPriceX96 value from the pool
+        invert: If True, return 1/price (default True for wstETH/ETH)
+
+    Returns:
+        Price as float
+    """
+    try:
+        # Use Decimal for high precision
+        sqrt_price = Decimal(str(sqrt_price_x96))
+        q96 = Decimal(2 ** 96)
+
+        # price = (sqrtPriceX96 / 2^96)^2
+        price = (sqrt_price / q96) ** 2
+
+        if invert and price > 0:
+            price = Decimal(1) / price
+
+        return float(price)
+    except (ValueError, ZeroDivisionError, TypeError):
+        return np.nan
+
+
+def process_uniswap(file_path, price_method="midprice", interval_minutes=1, invert_price=True):
     """
     Process Uniswap swaps CSV to interval-level aggregated data.
 
     Args:
         file_path: Path to Uniswap CSV file
-        price_formula: Formula for price calculation. Options:
-            - "amount0/amount1": price = amount0 / amount1 (default)
-            - "amount1/amount0": price = amount1 / amount0
+        price_method: Method for price calculation:
+            - "midprice": Use sqrtPriceX96 mid price (recommended)
+            - "vwap": Use amount0/amount1 VWAP (legacy)
         interval_minutes: Aggregation interval in minutes (default: 1)
+        invert_price: If True, invert the price (default True for wstETH/ETH)
     """
     df = pd.read_csv(file_path)
     interval_seconds = interval_minutes * 60
@@ -42,19 +87,44 @@ def process_uniswap(file_path, price_formula="amount0/amount1", interval_minutes
     df['amount0'] = pd.to_numeric(df['amount0'], errors='coerce').abs()
     df['amount1'] = pd.to_numeric(df['amount1'], errors='coerce').abs()
 
-    # Group by interval and aggregate.
-    agg = df.groupby('interval').agg({
-        'amount0': 'sum',
-        'amount1': 'sum',
-        'amountUSD': 'sum',
-        'gasprice': 'mean'
-    }).reset_index()
+    if price_method == "midprice":
+        # Calculate mid price from sqrtPriceX96
+        print("Using sqrtPriceX96 mid price calculation...")
+        df['sqrtPriceX96'] = pd.to_numeric(df['sqrtPriceX96'], errors='coerce')
+        df['mid_price'] = df['sqrtPriceX96'].apply(
+            lambda x: sqrt_price_x96_to_price(x, invert=invert_price)
+        )
 
-    # Calculate uniswap_price based on formula.
-    if price_formula == "amount0/amount1":
-        agg['uniswap_price'] = agg['amount0'] / agg['amount1']
+        # Sort by timestamp to get last price in each interval
+        df = df.sort_values('timestamp')
+
+        # Aggregate: sum volumes, take last mid_price per interval
+        agg = df.groupby('interval').agg({
+            'amount0': 'sum',
+            'amount1': 'sum',
+            'amountUSD': 'sum',
+            'gasprice': 'mean',
+            'mid_price': 'last'  # Take the last (most recent) mid price
+        }).reset_index()
+
+        agg['uniswap_price'] = agg['mid_price']
+        agg = agg.drop(columns=['mid_price'])
+
     else:
-        agg['uniswap_price'] = agg['amount1'] / agg['amount0']
+        # Legacy VWAP calculation
+        print("Using VWAP price calculation (legacy)...")
+        agg = df.groupby('interval').agg({
+            'amount0': 'sum',
+            'amount1': 'sum',
+            'amountUSD': 'sum',
+            'gasprice': 'mean'
+        }).reset_index()
+
+        # Calculate VWAP
+        if invert_price:
+            agg['uniswap_price'] = agg['amount0'] / agg['amount1']
+        else:
+            agg['uniswap_price'] = agg['amount1'] / agg['amount0']
 
     # Convert the interval (Unix timestamp) into a datetime index.
     agg['datetime'] = pd.to_datetime(agg['interval'], unit='s')
@@ -165,14 +235,17 @@ def main():
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 Examples:
-  # Aggregate to 1-minute intervals (default)
-  python aggregate_to_minute.py --uniswap swaps.csv --output minute_data.csv
+  # Aggregate using mid price (recommended)
+  python aggregate_to_minute.py --uniswap swaps.csv --output minute_data.csv --price_method midprice
 
-  # Aggregate to 5-minute intervals (for less active pools)
-  python aggregate_to_minute.py --uniswap swaps.csv --output 5min_data.csv --interval 5
+  # Aggregate using VWAP (legacy)
+  python aggregate_to_minute.py --uniswap swaps.csv --output minute_data.csv --price_method vwap
 
-  # Aggregate with Lido data for wstETH/ETH
+  # Aggregate to 10-minute intervals with Lido data
   python aggregate_to_minute.py --uniswap swaps.csv --lido lido.csv --output combined.csv --interval 10
+
+  # Don't invert price (for pools where token0 is the quote currency)
+  python aggregate_to_minute.py --uniswap swaps.csv --output data.csv --no-invert
         """
     )
     parser.add_argument("--uniswap", type=str, required=True,
@@ -183,15 +256,21 @@ Examples:
                         help="Path to save the output CSV file")
     parser.add_argument("--interval", type=int, default=1,
                         help="Aggregation interval in minutes (default: 1)")
-    parser.add_argument("--price_formula", type=str, default="amount0/amount1",
-                        choices=["amount0/amount1", "amount1/amount0"],
-                        help="Formula for price calculation")
+    parser.add_argument("--price_method", type=str, default="midprice",
+                        choices=["midprice", "vwap"],
+                        help="Price calculation method: 'midprice' (sqrtPriceX96, recommended) or 'vwap' (amount0/amount1, legacy)")
+    parser.add_argument("--no-invert", action="store_true",
+                        help="Don't invert price. Default inverts for wstETH/ETH (token0/token1 -> token1/token0)")
     args = parser.parse_args()
 
     interval_label = f"{args.interval}-minute" if args.interval > 1 else "minute"
+    invert_price = not args.no_invert
+
     print(f"Processing Uniswap data from: {args.uniswap}")
     print(f"Aggregation interval: {args.interval} minute(s)")
-    uniswap_df = process_uniswap(args.uniswap, args.price_formula, args.interval)
+    print(f"Price method: {args.price_method}")
+    print(f"Invert price: {invert_price}")
+    uniswap_df = process_uniswap(args.uniswap, args.price_method, args.interval, invert_price)
 
     if args.lido:
         print(f"Processing Lido data from: {args.lido}")

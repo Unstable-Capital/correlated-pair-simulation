@@ -89,17 +89,24 @@ def plot_trading_signals(trading_data, trades, output_file, args, stats,
     Saves the figure to the specified output file.
     """
     plt.figure(figsize=(12, 6))
-    plt.plot(trading_data.index, trading_data[price_column], label=y_label)
+    plt.plot(trading_data.index, trading_data[price_column], label=y_label, linewidth=0.5)
     for i, trade in enumerate(trades):
-        plt.plot(trade['buy time'], trade[buy_price_key], 'go', label='Buy Signal' if i == 0 else "")
-        plt.plot(trade['sell time'], trade[sell_price_key], 'ro', label='Sell Signal' if i == 0 else "")
+        plt.plot(trade['buy time'], trade[buy_price_key], 'go', markersize=4, label='Buy Signal' if i == 0 else "")
+        plt.plot(trade['sell time'], trade[sell_price_key], 'ro', markersize=4, label='Sell Signal' if i == 0 else "")
     plt.xlabel('Time')
     plt.ylabel(y_label)
-    title = (f"Trading Signals (Strategy: {args.strategy}): A={args.A} days, B={args.B}th percentile, "
-             f"C={args.C}th percentile, D={args.D} days, E={args.E} day offset\n"
-             f"Period: {trading_data.index.min()} to {trading_data.index.max()}")
-    plt.title(title)
-    plt.legend()
+
+    # Build title with descriptive parameter names
+    horizon = getattr(args, 'A', getattr(args, 'horizon', '?'))
+    upper_pct = getattr(args, 'B', getattr(args, 'upper_pct', '?'))
+    lower_pct = getattr(args, 'C', getattr(args, 'lower_pct', '?'))
+    strategy = getattr(args, 'strategy', 'percentile')
+
+    title = (f"Trading Signals: {strategy}\n"
+             f"Horizon={horizon}d, Upper={upper_pct}th pct, Lower={lower_pct}th pct\n"
+             f"Period: {trading_data.index.min().strftime('%Y-%m-%d')} to {trading_data.index.max().strftime('%Y-%m-%d')}")
+    plt.title(title, fontsize=10)
+    plt.legend(loc='upper right')
     stats_str = "\n".join([f"{k}: {v:.2f}" if isinstance(v, float) else f"{k}: {v}"
                             for k, v in stats.items()])
     plt.text(0.01, 0.01, stats_str, transform=plt.gca().transAxes, fontsize=6,
