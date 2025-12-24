@@ -45,6 +45,10 @@ SUBGRAPH_CONFIG = {
     "lido": {
         "mainnet": f"https://gateway.thegraph.com/api/{API_KEY}/subgraphs/id/Sxx812XgeKyzQPaBpR5YZWmGV5fZuBaPdh7DFhzSwiQ",
     },
+    # Balancer V3 Vault subgraph - contains pools and swaps
+    "balancer_v3": {
+        "mainnet": f"https://gateway.thegraph.com/api/{API_KEY}/subgraphs/id/4rixbLvpuBCwXTJSwyAzQgsLR8KprnyMfyCuXT8Fj5cd",
+    },
 }
 
 # Token addresses by chain
@@ -81,6 +85,9 @@ POOL_REGISTRY = {
     # Aerodrome (Base)
     "aerodrome:base:wsteth/weth": "0x861a2922be165a5bd41b1e482b49216b465e1b5f",
     "aerodrome:base:weth/wsteth": "0x861a2922be165a5bd41b1e482b49216b465e1b5f",  # Same pool, reverse order
+    # Balancer V3 (mainnet) - uses wrapped Aave tokens (waEthLidowstETH/waEthLidoWETH)
+    "balancer_v3:mainnet:wsteth/weth": "0xc4ce391d82d164c166df9c8336ddf84206b2f812",
+    "balancer_v3:mainnet:weth/wsteth": "0xc4ce391d82d164c166df9c8336ddf84206b2f812",  # Same pool
 }
 
 
@@ -554,6 +561,61 @@ query lidoTransfers($first: Int!, $skip: Int!) {
         return "blockTime"
 
 
+class BalancerV3SwapFetcher(SubgraphFetcher):
+    """
+    Fetcher for Balancer V3 swap data.
+
+    Note: Balancer V3 does NOT provide sqrtPriceX96 like Uniswap.
+    The price must be calculated from tokenAmountOut/tokenAmountIn.
+    This is an execution price (includes slippage), not a mid price.
+
+    For wstETH/WETH pool, the tokens are wrapped Aave tokens:
+    - waEthLidowstETH (Wrapped Aave Ethereum Lido wstETH)
+    - waEthLidoWETH (Wrapped Aave Ethereum Lido WETH)
+    """
+
+    QUERY = """
+query balancerSwaps($first: Int!, $skip: Int!, $pool: Bytes!) {
+  swaps(
+    first: $first,
+    skip: $skip,
+    orderBy: blockTimestamp,
+    orderDirection: asc,
+    where: { pool: $pool }
+  ) {
+    id
+    pool
+    tokenIn
+    tokenOut
+    tokenInSymbol
+    tokenOutSymbol
+    tokenAmountIn
+    tokenAmountOut
+    swapFeePercentage
+    blockNumber
+    blockTimestamp
+    transactionHash
+  }
+}
+"""
+
+    def __init__(self, subgraph_url, csv_filename, pool_address, num_threads=8, batch_size=1000):
+        super().__init__(subgraph_url, csv_filename, num_threads, batch_size)
+        self.pool_address = pool_address.lower()
+
+    def get_query(self):
+        return self.QUERY
+
+    def get_data_key(self):
+        return "swaps"
+
+    def get_timestamp_field(self):
+        return "blockTimestamp"
+
+    def get_query_variables(self, current_skip):
+        return {"first": self.batch_size, "skip": current_skip, "pool": self.pool_address}
+
+
 # ============================================================================
 # CONVENIENCE FUNCTIONS
 # ============================================================================
@@ -564,7 +626,7 @@ def fetch_swaps(protocol: str, chain: str, pair: str = None, pool: str = None,
     Fetch swap data for a protocol/chain/pair combination.
 
     Args:
-        protocol: Protocol name (uniswap, aerodrome, camelot)
+        protocol: Protocol name (uniswap, aerodrome, balancer_v3)
         chain: Chain name (base, arbitrum, mainnet)
         pair: Token pair like "wsteth/weth" (optional if pool provided)
         pool: Pool address (optional if pair provided)
@@ -583,7 +645,15 @@ def fetch_swaps(protocol: str, chain: str, pair: str = None, pool: str = None,
         tokens = pair.lower().split("/")
         if len(tokens) != 2:
             raise ValueError(f"Invalid pair format: {pair}. Use token0/token1")
-        pool_address = discover_pool(protocol, chain, tokens[0], tokens[1])
+        # For balancer_v3, use registry directly (different discovery logic)
+        if protocol == "balancer_v3":
+            key1 = f"{protocol}:{chain}:{tokens[0]}/{tokens[1]}"
+            key2 = f"{protocol}:{chain}:{tokens[1]}/{tokens[0]}"
+            pool_address = POOL_REGISTRY.get(key1) or POOL_REGISTRY.get(key2)
+            if not pool_address:
+                raise ValueError(f"No registered pool for {pair} on {protocol}/{chain}")
+        else:
+            pool_address = discover_pool(protocol, chain, tokens[0], tokens[1])
     else:
         raise ValueError("Either --pair or --pool is required")
 
@@ -591,7 +661,11 @@ def fetch_swaps(protocol: str, chain: str, pair: str = None, pool: str = None,
     print(f"Pool: {pool_address}")
     print(f"Output: {output}")
 
-    fetcher = SwapFetcher(subgraph_url, output, pool_address, threads)
+    # Use appropriate fetcher based on protocol
+    if protocol == "balancer_v3":
+        fetcher = BalancerV3SwapFetcher(subgraph_url, output, pool_address, threads)
+    else:
+        fetcher = SwapFetcher(subgraph_url, output, pool_address, threads)
     fetcher.fetch()
 
 
