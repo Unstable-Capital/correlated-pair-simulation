@@ -5,8 +5,9 @@ Analyze how long trade opportunities last at different BPS thresholds.
 This script:
 1. Reads raw Uniswap wstETH/ETH swap data
 2. Calculates mid price from sqrtPriceX96 at each swap
-3. Fetches Lido price at each swap time (last available before swap)
-4. Calculates ratio = uniswap_mid_price / lido_price
+3. Filters to last swap per block (highest logIndex) to remove MEV
+4. Fetches Lido price at each swap time (last available before swap)
+5. Calculates ratio = uniswap_mid_price / lido_price
 5. Computes TWAP of ratio over configurable windows (7, 14, 30 days)
 6. Tracks when ratio enters/exits different BPS thresholds from TWAP
 7. Calculates duration of each "opportunity period" in blocks
@@ -307,6 +308,11 @@ def analyze_window(df, window_days, bps_thresholds, output_dir):
     df = df.sort_values(['timestamp', 'logIndex']).reset_index(drop=True)
     print(f"Sorted by (timestamp, logIndex) for proper intra-block ordering")
 
+    # Use last swap per block (filter MEV sandwich attacks)
+    last_swap_idx = df.groupby('block_number')['logIndex'].idxmax()
+    df = df.loc[last_swap_idx].reset_index(drop=True)
+    print(f"Using last swap per block: {len(df):,} blocks")
+
     # Calculate TWAP
     print(f"Calculating {window_days}-day TWAP...")
 
@@ -372,8 +378,7 @@ def main():
     args = parser.parse_args()
 
     # BPS thresholds to analyze
-    bps_thresholds = [5, 10, 15, 20, 25, 30, 35, 40, 45, 50,
-                      55, 60, 65, 70, 75, 80, 85, 90, 95, 100]
+    bps_thresholds = [5, 10, 15, 20, 25, 30, 35, 40, 45, 50]
 
     # Time windows to analyze
     windows = [7, 14, 30]
