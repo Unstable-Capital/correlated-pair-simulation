@@ -13,39 +13,54 @@ import argparse
 import os
 import pandas as pd
 import numpy as np
-from glob import glob
 
 
-def load_signal_counts(window, threshold, data_dir):
-    """Load entry signals and count block signals from CSV."""
-    entry_signals_file = os.path.join(data_dir, f'twap_{window}d_{threshold}bps_entry_signals.csv')
+def discover_configs(data_dir):
+    """Auto-discover configs from trade CSV filenames in data_dir.
 
-    n_entry_signals = 0
-    n_block_signals = 0
+    Matches patterns like: twap_7d_5bps_d1_trades.csv, twap_14d_10bps_d0_trades.csv
+    Also supports legacy: twap_7d_5bps_trades.csv (treated as exec_delay=None)
+    """
+    import re
+    new_configs = set()
+    legacy_configs = []
+    for f in sorted(os.listdir(data_dir)):
+        # New format: twap_{window}d_{bps}bps_d{delay}_trades.csv
+        m = re.match(r'twap_(\d+)d_(\d+)bps_d(\d+)_trades\.csv', f)
+        if m:
+            w, t, d = int(m.group(1)), int(m.group(2)), int(m.group(3))
+            new_configs.add((w, t, d))
+            continue
+        # Legacy format: twap_{window}d_{bps}bps_trades.csv
+        m = re.match(r'twap_(\d+)d_(\d+)bps_trades\.csv', f)
+        if m:
+            legacy_configs.append((int(m.group(1)), int(m.group(2))))
 
-    if os.path.exists(entry_signals_file):
-        entry_df = pd.read_csv(entry_signals_file)
-        n_entry_signals = len(entry_df)
-
-    return n_entry_signals, n_block_signals
+    configs = sorted(new_configs)
+    # Only include legacy configs if no _d0 version exists
+    for w, t in legacy_configs:
+        if (w, t, 0) not in new_configs:
+            configs.append((w, t, None))
+    return configs
 
 
 def analyze_strategies(data_dir, year_filter=None):
-    """Analyze all TWAP strategy configurations."""
+    """Analyze all TWAP strategy configurations found in data_dir."""
 
-    configs = [
-        (7, 5), (7, 10),
-        (14, 5), (14, 10),
-        (30, 5), (30, 10),
-        (60, 5), (60, 10),
-        (120, 5), (120, 10)
-    ]
+    configs = discover_configs(data_dir)
+    if not configs:
+        print(f"No trade CSVs found in {data_dir}")
+        return pd.DataFrame()
 
     results = []
 
-    for window, threshold in configs:
-        trades_file = os.path.join(data_dir, f'twap_{window}d_{threshold}bps_trades.csv')
-        signals_file = os.path.join(data_dir, f'twap_{window}d_{threshold}bps_entry_signals.csv')
+    for window, threshold, exec_delay in configs:
+        if exec_delay is not None:
+            trades_file = os.path.join(data_dir, f'twap_{window}d_{threshold}bps_d{exec_delay}_trades.csv')
+            signals_file = os.path.join(data_dir, f'twap_{window}d_{threshold}bps_d{exec_delay}_entry_signals.csv')
+        else:
+            trades_file = os.path.join(data_dir, f'twap_{window}d_{threshold}bps_trades.csv')
+            signals_file = os.path.join(data_dir, f'twap_{window}d_{threshold}bps_entry_signals.csv')
 
         if not os.path.exists(trades_file):
             print(f"Warning: {trades_file} not found, skipping")
@@ -95,10 +110,12 @@ def analyze_strategies(data_dir, year_filter=None):
             n_long = 0
             n_short = 0
 
+        delay_label = f"/d{exec_delay}" if exec_delay is not None else ""
         results.append({
-            'Config': f'{window}d/{threshold}bps',
+            'Config': f'{window}d/{threshold}bps{delay_label}',
             'Window': window,
             'Threshold': threshold,
+            'Exec Delay': exec_delay if exec_delay is not None else '',
             'Entry Signals': n_entry_signals,
             'Trades': n_trades,
             'Long': n_long,

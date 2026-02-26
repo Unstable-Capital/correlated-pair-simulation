@@ -331,7 +331,7 @@ def calculate_twap_with_outlier_removal(df, window_blocks):
     return pd.Series(twap_full, index=df.index)
 
 
-def analyze_signals_and_trades(df, threshold_bps=5):
+def analyze_signals_and_trades(df, threshold_bps=5, exec_delay=1):
     """
     Analyze block signals, entry signals, and simulate mean-reversion trades.
 
@@ -342,10 +342,14 @@ def analyze_signals_and_trades(df, threshold_bps=5):
     Signal detection uses RATIO (uniswap_price / lido_price) vs TWAP of ratio.
     Return calculation uses actual UNISWAP MID PRICE for accurate PnL.
 
+    Args:
+        exec_delay: Number of blocks after signal to use for execution price.
+                    0 = same block (optimistic), 1 = next block (realistic).
+
     Returns:
         Tuple of (trades, entry_signals, block_signals_df)
     """
-    print(f"\nAnalyzing signals and trades with {threshold_bps}bps threshold...")
+    print(f"\nAnalyzing signals and trades with {threshold_bps}bps threshold (exec_delay={exec_delay})...")
 
     ratios = df['ratio'].values
     mid_prices = df['mid_price'].values  # For return calculation
@@ -487,21 +491,24 @@ def analyze_signals_and_trades(df, threshold_bps=5):
 
         if position is None:
             if is_above:
+                exec_idx = min(i + exec_delay, n - 1)
                 position = 'short'
                 entry_block_idx = i
                 entry_ratio = current_ratio
-                entry_mid_price = current_mid_price
+                entry_mid_price = mid_prices[exec_idx]
                 entry_twap = current_twap
             elif is_below:
+                exec_idx = min(i + exec_delay, n - 1)
                 position = 'long'
                 entry_block_idx = i
                 entry_ratio = current_ratio
-                entry_mid_price = current_mid_price
+                entry_mid_price = mid_prices[exec_idx]
                 entry_twap = current_twap
         else:
             if position == 'short' and current_ratio <= current_twap:
+                exec_idx = min(i + exec_delay, n - 1)
                 exit_ratio = current_ratio
-                exit_mid_price = current_mid_price
+                exit_mid_price = mid_prices[exec_idx]
                 exit_twap = current_twap
                 # Return calculation uses actual Uniswap mid prices
                 # Short: sell high, buy low -> (entry - exit) / entry
@@ -529,8 +536,9 @@ def analyze_signals_and_trades(df, threshold_bps=5):
                 position = None
 
             elif position == 'long' and current_ratio >= current_twap:
+                exec_idx = min(i + exec_delay, n - 1)
                 exit_ratio = current_ratio
-                exit_mid_price = current_mid_price
+                exit_mid_price = mid_prices[exec_idx]
                 exit_twap = current_twap
                 # Return calculation uses actual Uniswap mid prices
                 # Long: buy low, sell high -> (exit - entry) / entry
@@ -678,7 +686,7 @@ def calculate_monthly_stats(trades, entry_signals, block_signals_df):
     return overall_stats, short_stats, long_stats
 
 
-def create_visualization(df, trades, entry_signals, stats_tuple, twap_days, threshold_bps, output_dir):
+def create_visualization(df, trades, entry_signals, stats_tuple, twap_days, threshold_bps, output_dir, exec_delay=1):
     """Create high-resolution visualization with trade markers and stats tables."""
     print("\nCreating visualization...")
 
@@ -884,7 +892,7 @@ def create_visualization(df, trades, entry_signals, stats_tuple, twap_days, thre
                           'LONG SIGNALS (Below TWAP) - Monthly Statistics', title_color='red')
 
     # Save high-resolution - include threshold in filename
-    output_file = os.path.join(output_dir, f"ratio_twap_{twap_days}d_{int(threshold_bps)}bps_trading.png")
+    output_file = os.path.join(output_dir, f"ratio_twap_{twap_days}d_{int(threshold_bps)}bps_d{exec_delay}_trading.png")
     plt.savefig(output_file, dpi=300, bbox_inches='tight', facecolor='white')
     plt.close()
     print(f"Saved: {output_file}")
@@ -900,11 +908,14 @@ def main():
                         help='Entry threshold in basis points (default: 5)')
     parser.add_argument('--interpolate-lido', action='store_true',
                         help='Use 5-day rolling median interpolation for Lido price')
+    parser.add_argument('--exec-delay', type=int, default=1,
+                        help='Blocks after signal for execution price (0=same block, 1=next block, default: 1)')
     args = parser.parse_args()
 
     twap_days = args.twap_days
     threshold_bps = args.threshold_bps
     interpolate_lido = args.interpolate_lido
+    exec_delay = args.exec_delay
     window_blocks = twap_days * BLOCKS_PER_DAY
 
     # Set output directory based on interpolation mode
@@ -918,6 +929,7 @@ def main():
     print(f"Ratio TWAP Trading Analysis")
     print(f"TWAP Window: {twap_days} days ({window_blocks:,} blocks)")
     print(f"Entry Threshold: {threshold_bps} bps")
+    print(f"Execution Delay: {exec_delay} block(s)")
     print(f"Lido Price Mode: {'Interpolated (5d rolling median)' if interpolate_lido else 'Raw (step-wise)'}")
     print("=" * 70)
 
@@ -928,7 +940,7 @@ def main():
     df['twap'] = calculate_twap_with_outlier_removal(df, window_blocks)
 
     # Analyze signals and simulate trading
-    trades, entry_signals, block_signals_df = analyze_signals_and_trades(df, threshold_bps)
+    trades, entry_signals, block_signals_df = analyze_signals_and_trades(df, threshold_bps, exec_delay)
 
     # Calculate monthly stats (returns tuple of overall, short, long)
     stats_tuple = calculate_monthly_stats(trades, entry_signals, block_signals_df)
@@ -964,17 +976,17 @@ def main():
 
     # Create visualization
     output_file = create_visualization(df, trades, entry_signals, stats_tuple, twap_days,
-                                       threshold_bps, output_dir)
+                                       threshold_bps, output_dir, exec_delay)
 
     # Save trades to CSV - include threshold in filename
     if trades:
-        trades_csv = os.path.join(output_dir, f"twap_{twap_days}d_{int(threshold_bps)}bps_trades.csv")
+        trades_csv = os.path.join(output_dir, f"twap_{twap_days}d_{int(threshold_bps)}bps_d{exec_delay}_trades.csv")
         pd.DataFrame(trades).to_csv(trades_csv, index=False)
         print(f"\nSaved trades: {trades_csv}")
 
     # Save entry signals to CSV
     if entry_signals:
-        signals_csv = os.path.join(output_dir, f"twap_{twap_days}d_{int(threshold_bps)}bps_entry_signals.csv")
+        signals_csv = os.path.join(output_dir, f"twap_{twap_days}d_{int(threshold_bps)}bps_d{exec_delay}_entry_signals.csv")
         pd.DataFrame(entry_signals).to_csv(signals_csv, index=False)
         print(f"Saved entry signals: {signals_csv}")
 

@@ -145,6 +145,7 @@ Analyzes what execution price is available in block N+1 after detecting a signal
 | **Measures** | Profit-relative deviation: `signal_sign * (exec_bps - signal_bps)`. Positive = signal improved by execution time |
 | **Modes** | Block-last (default, filters MEV) and all-swaps |
 | **Key metric** | `profit_diff` per BPS range (5-10, 10-15, ... 50-55 bps) |
+| **Note** | Uses ratio (not raw Uniswap price) for both signal and execution BPS. Over a 1-block delay the Lido price is unchanged, so ratio diff ≈ price diff. |
 
 ### 2.9 Signal Reversion Analysis
 Measures blocks from signal entry until ratio crosses back through TWAP (zero crossing), with return calculation.
@@ -184,13 +185,17 @@ Simulates mean-reversion trades using rolling TWAP with entry/exit visualization
 
 | | |
 |---|---|
-| **Script** | `2_exploratory/twap_mean_reversion/ratio_twap_trading_analysis.py` |
-| **Usage** | `python ratio_twap_trading_analysis.py --twap-days 7 --threshold-bps 5 [--interpolate-lido]` |
-| **Output** | `ratio_twap_{window}d_{bps}bps_trading.png` - chart with ratio, TWAP, threshold bands, entry/exit dots |
-| | `twap_{window}d_{bps}bps_trades.csv` - trade records |
-| | `twap_{window}d_{bps}bps_entry_signals.csv` - signal records |
-| **Output dirs** | `output_price/`, `output_price_interpolate_lido/`, `output_ratio/` |
-| **Configurations** | 7/14/30/60/120d windows x 5/10 bps thresholds |
+| **Scripts** | `2_exploratory/twap_mean_reversion/ratio_twap_trading_analysis.py` - single-config Python (standalone) |
+| | `2_exploratory/twap_mean_reversion/ratio_twap_batch.py` - multi-config batch runner (Rust-accelerated) |
+| **Rust extension** | `2_exploratory/twap_mean_reversion/rust_ext/` - PyO3 module: Fenwick-tree TWAP, multi-config signal/trade loop |
+| **Batch usage** | `python ratio_twap_batch.py --twap-days 7 14 30 --threshold-bps 5 10 --exec-delay 0 1 [--no-plots]` |
+| **Key args** | `--twap-days` or `--window-blocks` (direct block count), `--threshold-bps`, `--exec-delay`, `--interpolate-lido` |
+| **Output** | `ratio_twap_{window}d_{bps}bps_d{delay}_trading.png` - chart with ratio, TWAP, bands, entry/exit markers |
+| | `twap_{window}d_{bps}bps_d{delay}_trades.csv` - trade records with bps_return |
+| | `twap_{window}d_{bps}bps_d{delay}_entry_signals.csv` - signal records |
+| **Output dirs** | `output_price/ratio_twap_trading_analysis/`, `output_price_interpolate_lido/` |
+| **Performance** | Batch: ~1.7s computation for 20 configs (vs ~1.5hrs Python). Data load ~30s dominates. |
+| **Build** | `cd rust_ext && maturin develop --release` (requires Rust toolchain) |
 
 ### 2.13 Strategy Summary
 Compares all TWAP strategy configurations side by side.
