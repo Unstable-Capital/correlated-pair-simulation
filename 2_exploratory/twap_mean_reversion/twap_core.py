@@ -23,7 +23,21 @@ import matplotlib.dates as mdates
 from matplotlib.lines import Line2D
 from datetime import datetime, timedelta
 
-# Constants
+# Chain configuration
+CHAIN_CONFIG = {
+    'mainnet': {
+        'blocks_per_day': 7200,       # ~12 seconds per block
+        'swaps_file': 'data/mainnet/wsteth_eth_swaps_sorted.csv',
+        'invert_price': False,        # token0=wstETH, token1=WETH → price is ETH/wstETH
+    },
+    'base': {
+        'blocks_per_day': 43200,      # 2 seconds per block
+        'swaps_file': 'data/base/aerodrome_wsteth_eth_swaps_sorted.csv',
+        'invert_price': True,         # token0=WETH, token1=wstETH → need 1/price for ETH/wstETH
+    },
+}
+
+# Default for backward compatibility
 BLOCKS_PER_DAY = 7200  # ~12 seconds per block on Ethereum mainnet
 
 
@@ -180,10 +194,30 @@ def get_lido_price_at_time(timestamps, lido_df):
     return lido_prices[indices]
 
 
-def load_ratio_data(interpolate_lido=False):
-    """Load and prepare the ratio data with forward-fill per block."""
-    swaps_file = "data/mainnet/wsteth_eth_swaps_sorted.csv"
+def load_ratio_data(interpolate_lido=False, chain='mainnet'):
+    """Load and prepare the ratio data with forward-fill per block.
+
+    Uses a pickle cache for fast reloads. The cache is invalidated when source
+    CSV files are newer than the cached file.
+    """
+    cfg = CHAIN_CONFIG[chain]
+    swaps_file = cfg['swaps_file']
     lido_file = "data/lido/lido_transfers_sorted.csv"
+
+    # Check pickle cache
+    cache_suffix = f"_{chain}" + ("_interp" if interpolate_lido else "")
+    cache_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), '.cache')
+    cache_path = os.path.join(cache_dir, f"ratio_data{cache_suffix}.pkl")
+
+    source_files = [swaps_file, lido_file]
+    if os.path.exists(cache_path):
+        cache_mtime = os.path.getmtime(cache_path)
+        sources_mtime = max(os.path.getmtime(f) for f in source_files if os.path.exists(f))
+        if cache_mtime > sources_mtime:
+            print(f"Loading cached data from {cache_path}...")
+            result = pd.read_pickle(cache_path)
+            print(f"  Loaded {len(result):,} blocks from cache")
+            return result
 
     # Load Lido prices (with or without interpolation)
     if interpolate_lido:
@@ -192,7 +226,7 @@ def load_ratio_data(interpolate_lido=False):
         lido_df = load_lido_prices(lido_file)
 
     # Load swap data
-    print(f"\nLoading swap data from {swaps_file}...")
+    print(f"\nLoading swap data from {swaps_file} (chain={chain})...")
     df = pd.read_csv(swaps_file)
     print(f"  Loaded {len(df):,} swaps")
 
@@ -203,6 +237,9 @@ def load_ratio_data(interpolate_lido=False):
     # Calculate mid price
     print("Calculating mid price from sqrtPriceX96...")
     df['mid_price'] = df['sqrtPriceX96'].apply(sqrt_price_x96_to_price)
+    if cfg['invert_price']:
+        print("  Inverting price (token0=WETH, token1=wstETH on this chain)")
+        df['mid_price'] = 1.0 / df['mid_price'].replace(0, np.nan)
 
     # Get Lido price at each swap
     print("Getting Lido price at each swap time...")
@@ -252,6 +289,11 @@ def load_ratio_data(interpolate_lido=False):
     all_blocks = all_blocks.reset_index(drop=True)
 
     print(f"  Total blocks after forward-fill: {len(all_blocks):,}")
+
+    # Save to pickle cache for fast reloads
+    os.makedirs(cache_dir, exist_ok=True)
+    all_blocks.to_pickle(cache_path)
+    print(f"  Cached to {cache_path}")
 
     return all_blocks
 
@@ -686,18 +728,22 @@ def calculate_monthly_stats(trades, entry_signals, block_signals_df):
     return overall_stats, short_stats, long_stats
 
 
-def create_visualization(df, trades, entry_signals, stats_tuple, twap_days, threshold_bps, output_dir, exec_delay=1):
-    """Create high-resolution visualization with trade markers and stats tables."""
+def create_visualization(df, trades, entry_signals, stats_tuple, twap_days, threshold_bps, output_dir, exec_delay=1, dpi=150):
+    """Create visualization with trade markers and stats tables."""
     print("\nCreating visualization...")
 
     overall_stats, short_stats, long_stats = stats_tuple
 
-    # Downsample for main line plotting (every 100th block)
-    plot_df = df.iloc[::100].copy()
-
-    # Calculate y-axis limits from 0.1 and 99.9 percentile
-    y_min = np.percentile(df['ratio'].dropna(), 0.1)
-    y_max = np.percentile(df['ratio'].dropna(), 99.9)
+    # Downsample for main line plotting (every 100th block).
+    # If df.attrs has pre-computed percentiles, it's already downsampled by the caller.
+    if 'ratio_p01' in df.attrs:
+        plot_df = df
+        y_min = df.attrs['ratio_p01']
+        y_max = df.attrs['ratio_p999']
+    else:
+        plot_df = df.iloc[::100].copy()
+        y_min = np.percentile(df['ratio'].dropna(), 0.1)
+        y_max = np.percentile(df['ratio'].dropna(), 99.9)
 
     # Create figure with space for stats tables (3 panels)
     fig = plt.figure(figsize=(24, 22))
@@ -893,7 +939,7 @@ def create_visualization(df, trades, entry_signals, stats_tuple, twap_days, thre
 
     # Save high-resolution - include threshold in filename
     output_file = os.path.join(output_dir, f"ratio_twap_{twap_days}d_{int(threshold_bps)}bps_d{exec_delay}_trading.png")
-    plt.savefig(output_file, dpi=300, bbox_inches='tight', facecolor='white')
+    plt.savefig(output_file, dpi=dpi, bbox_inches='tight', facecolor='white')
     plt.close()
     print(f"Saved: {output_file}")
 

@@ -6,7 +6,7 @@ Reads all trade and signal CSVs and produces a comparison summary.
 Can filter by year.
 
 Usage:
-    python summarize_twap_strategies.py [--year 2025]
+    python twap_summarize.py [--year 2025]
 """
 
 import argparse
@@ -18,29 +18,52 @@ import numpy as np
 def discover_configs(data_dir):
     """Auto-discover configs from trade CSV filenames in data_dir.
 
+    Searches data_dir and its immediate subdirectories (e.g., 7d/, 14d/).
     Matches patterns like: twap_7d_5bps_d1_trades.csv, twap_14d_10bps_d0_trades.csv
     Also supports legacy: twap_7d_5bps_trades.csv (treated as exec_delay=None)
     """
     import re
     new_configs = set()
     legacy_configs = []
-    for f in sorted(os.listdir(data_dir)):
-        # New format: twap_{window}d_{bps}bps_d{delay}_trades.csv
+
+    # Collect all trade CSVs from data_dir and its subdirectories
+    trade_files = []
+    for entry in sorted(os.listdir(data_dir)):
+        full = os.path.join(data_dir, entry)
+        if os.path.isdir(full):
+            for f in sorted(os.listdir(full)):
+                if f.endswith('_trades.csv'):
+                    trade_files.append((full, f))
+        elif entry.endswith('_trades.csv'):
+            trade_files.append((data_dir, entry))
+
+    for dirpath, f in trade_files:
+        # New format (days): twap_{window}d_{bps}bps_d{delay}_trades.csv
         m = re.match(r'twap_(\d+)d_(\d+)bps_d(\d+)_trades\.csv', f)
         if m:
             w, t, d = int(m.group(1)), int(m.group(2)), int(m.group(3))
-            new_configs.add((w, t, d))
+            new_configs.add((w, t, 'd', d, dirpath))
+            continue
+        # Block-based format: twap_{blocks}b_{bps}bps_d{delay}_trades.csv
+        m = re.match(r'twap_(\d+)b_(\d+)bps_d(\d+)_trades\.csv', f)
+        if m:
+            w, t, d = int(m.group(1)), int(m.group(2)), int(m.group(3))
+            new_configs.add((w, t, 'b', d, dirpath))
             continue
         # Legacy format: twap_{window}d_{bps}bps_trades.csv
         m = re.match(r'twap_(\d+)d_(\d+)bps_trades\.csv', f)
         if m:
-            legacy_configs.append((int(m.group(1)), int(m.group(2))))
+            legacy_configs.append((int(m.group(1)), int(m.group(2)), dirpath))
 
-    configs = sorted(new_configs)
+    # Sort: days first (by day count), then blocks (by block count)
+    days_configs = sorted([c for c in new_configs if c[2] == 'd'], key=lambda x: (x[0], x[1], x[3]))
+    block_configs = sorted([c for c in new_configs if c[2] == 'b'], key=lambda x: (x[0], x[1], x[3]))
+    configs = days_configs + block_configs
     # Only include legacy configs if no _d0 version exists
-    for w, t in legacy_configs:
-        if (w, t, 0) not in new_configs:
-            configs.append((w, t, None))
+    new_keys = {(w, t) for w, t, unit, d, _ in new_configs if unit == 'd'}
+    for w, t, dirpath in legacy_configs:
+        if (w, t) not in new_keys:
+            configs.append((w, t, 'd', None, dirpath))
     return configs
 
 
@@ -54,13 +77,14 @@ def analyze_strategies(data_dir, year_filter=None):
 
     results = []
 
-    for window, threshold, exec_delay in configs:
+    for window, threshold, unit, exec_delay, dirpath in configs:
+        wlabel = f"{window}{unit}"
         if exec_delay is not None:
-            trades_file = os.path.join(data_dir, f'twap_{window}d_{threshold}bps_d{exec_delay}_trades.csv')
-            signals_file = os.path.join(data_dir, f'twap_{window}d_{threshold}bps_d{exec_delay}_entry_signals.csv')
+            trades_file = os.path.join(dirpath, f'twap_{wlabel}_{threshold}bps_d{exec_delay}_trades.csv')
+            signals_file = os.path.join(dirpath, f'twap_{wlabel}_{threshold}bps_d{exec_delay}_entry_signals.csv')
         else:
-            trades_file = os.path.join(data_dir, f'twap_{window}d_{threshold}bps_trades.csv')
-            signals_file = os.path.join(data_dir, f'twap_{window}d_{threshold}bps_entry_signals.csv')
+            trades_file = os.path.join(dirpath, f'twap_{wlabel}_{threshold}bps_trades.csv')
+            signals_file = os.path.join(dirpath, f'twap_{wlabel}_{threshold}bps_entry_signals.csv')
 
         if not os.path.exists(trades_file):
             print(f"Warning: {trades_file} not found, skipping")
@@ -112,8 +136,8 @@ def analyze_strategies(data_dir, year_filter=None):
 
         delay_label = f"/d{exec_delay}" if exec_delay is not None else ""
         results.append({
-            'Config': f'{window}d/{threshold}bps{delay_label}',
-            'Window': window,
+            'Config': f'{wlabel}/{threshold}bps{delay_label}',
+            'Window': f'{window}{unit}',
             'Threshold': threshold,
             'Exec Delay': exec_delay if exec_delay is not None else '',
             'Entry Signals': n_entry_signals,
@@ -180,11 +204,15 @@ def main():
     parser = argparse.ArgumentParser(description='Summarize TWAP Strategy Results')
     parser.add_argument('--year', type=int, default=None,
                         help='Filter by year (e.g., 2025)')
+    parser.add_argument('--data-dir', type=str, default=None,
+                        help='Directory containing trade CSVs (default: output_price/ratio_twap_trading_analysis)')
+    parser.add_argument('--output-dir', type=str, default=None,
+                        help='Directory to save output (default: output_price/summarize_twap_strategies)')
     args = parser.parse_args()
 
     script_dir = os.path.dirname(os.path.abspath(__file__))
-    data_dir = os.path.join(script_dir, 'output_price', 'ratio_twap_trading_analysis')
-    output_dir = os.path.join(script_dir, 'output_price', 'summarize_twap_strategies')
+    data_dir = args.data_dir or os.path.join(script_dir, 'output_price', 'ratio_twap_trading_analysis')
+    output_dir = args.output_dir or os.path.join(script_dir, 'output_price', 'summarize_twap_strategies')
 
     # Ensure output directory exists
     os.makedirs(output_dir, exist_ok=True)

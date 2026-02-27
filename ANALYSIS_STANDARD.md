@@ -10,7 +10,7 @@
 
 **Outlier Removal**: Apply 1/99th percentile filtering within each rolling window. Ratios outside this range are excluded from TWAP calculation. Requires minimum 10 data points in window.
 
-**Window Sizes**: Standard windows are 7, 14, and 30 days.
+**Window Sizes**: Use `{N}d` for day-based windows and `{N}b` for block-based windows. 1 day = 7200 blocks (12s block time). Standard day windows: 7, 14, 30, 60, 120 days. Sub-day windows (e.g., 150b, 900b, 3600b) are valid but note that swap sparsity increases at shorter windows — only ~5.5% of blocks contain actual swaps, so sub-day TWAPs are computed over mostly forward-filled prices.
 
 ## wstETH/Lido Price Drift Analysis
 
@@ -36,6 +36,10 @@ Three distinct levels of analysis:
 
 **Signal Block**: Block N where signal is detected (end-of-block price)
 
-**Execution Block**: Block N+1; earliest realistic execution after observing signal
+**Execution Delay (exec_delay)**: Parameter D controlling the gap between signal and execution. Block N+D is the execution block. D=1 is the realistic minimum (earliest possible execution after observing end-of-block signal). D=0 is a theoretical oracle baseline — it uses the same block's price for both signal and execution, which is not achievable in practice.
 
-**Execution Price**: Last swap price of block N+1 (not signal block price)
+**Execution Price**: Last swap price of block N+D (not signal block price)
+
+## Annualization
+
+**Method**: Simple linear scaling, not compounded. `annualized_pct = total_bps / 10000 * 100`. For quarterly breakdowns, `annualized_pct = quarterly_bps / 10000 * 100 * 4`.

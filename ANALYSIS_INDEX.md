@@ -185,28 +185,45 @@ Simulates mean-reversion trades using rolling TWAP with entry/exit visualization
 
 | | |
 |---|---|
-| **Scripts** | `2_exploratory/twap_mean_reversion/ratio_twap_trading_analysis.py` - single-config Python (standalone) |
-| | `2_exploratory/twap_mean_reversion/ratio_twap_batch.py` - multi-config batch runner (Rust-accelerated) |
+| **Scripts** | `2_exploratory/twap_mean_reversion/twap_core.py` - core library + single-config runner |
+| | `2_exploratory/twap_mean_reversion/twap_batch.py` - multi-config batch runner (Rust-accelerated) |
+| | `2_exploratory/twap_mean_reversion/run_all.sh` - full regeneration orchestrator (all chains + summaries) |
 | **Rust extension** | `2_exploratory/twap_mean_reversion/rust_ext/` - PyO3 module: Fenwick-tree TWAP, multi-config signal/trade loop |
-| **Batch usage** | `python ratio_twap_batch.py --twap-days 7 14 30 --threshold-bps 5 10 --exec-delay 0 1 [--no-plots]` |
-| **Key args** | `--twap-days` or `--window-blocks` (direct block count), `--threshold-bps`, `--exec-delay`, `--interpolate-lido` |
-| **Output** | `ratio_twap_{window}d_{bps}bps_d{delay}_trading.png` - chart with ratio, TWAP, bands, entry/exit markers |
-| | `twap_{window}d_{bps}bps_d{delay}_trades.csv` - trade records with bps_return |
-| | `twap_{window}d_{bps}bps_d{delay}_entry_signals.csv` - signal records |
-| **Output dirs** | `output_price/ratio_twap_trading_analysis/`, `output_price_interpolate_lido/` |
-| **Performance** | Batch: ~1.7s computation for 20 configs (vs ~1.5hrs Python). Data load ~30s dominates. |
+| **Batch usage** | `python twap_batch.py --twap-days 7 14 30 --threshold-bps 5 10 --exec-delay 0 1 [--no-plots]` |
+| **Key args** | `--twap-days` or `--window-blocks`, `--threshold-bps`, `--exec-delay`, `--interpolate-lido`, `--chain`, `--plot-delays`, `--dpi` |
+| **Output** | `ratio_twap_{window}_{bps}bps_d{delay}_trading.png` - chart with ratio, TWAP, bands, entry/exit markers |
+| | `twap_{window}_{bps}bps_d{delay}_trades.csv` - trade records with bps_return |
+| | `twap_{window}_{bps}bps_d{delay}_entry_signals.csv` - signal records |
+| **Output dirs** | `output_price/` (mainnet), `output_price_interpolate_lido/` (mainnet+lido interp), `output_price_base/` (base) |
+| **Caching** | Pickle cache in `.cache/` dir, invalidated when source CSVs change |
+| **Performance** | Full regen ~23 min (mainnet+base, 6 batches + summaries). Rust TWAP+signals ~10s per batch. |
 | **Build** | `cd rust_ext && maturin develop --release` (requires Rust toolchain) |
 
-### 2.13 Strategy Summary
-Compares all TWAP strategy configurations side by side.
+### 2.13 Strategy Summary & Quarterly Breakdown
+Compares all TWAP strategy configurations side by side, with quarterly drill-down.
 
 | | |
 |---|---|
-| **Script** | `2_exploratory/twap_mean_reversion/summarize_twap_strategies.py` |
-| **Usage** | `python summarize_twap_strategies.py [--year 2025]` |
-| **Output** | Strategy comparison: total return, avg return, trade count, win rate, capital efficiency |
+| **Scripts** | `2_exploratory/twap_mean_reversion/twap_summarize.py` - all-time strategy comparison |
+| | `2_exploratory/twap_mean_reversion/twap_quarterly.py` - quarterly breakdown per config |
+| **Usage** | `python twap_summarize.py [--data-dir ...] [--output-dir ...]` |
+| **Output** | `strategy_summary_all.csv`, `quarterly_summary.csv`, `quarterly_summary.md` |
 
-### 2.14 Regime Analysis
+### 2.14 Data Collection Block Planning
+Computes deduplicated block sets across all TWAP profiles for aggregator data collection, with delay expansion.
+
+| | |
+|---|---|
+| **Script** | `2_exploratory/twap_mean_reversion/twap_collection_blocks.py` |
+| **Usage** | `python twap_collection_blocks.py --max-delay 3 [--windows 7d 14d] [--thresholds 5 10]` |
+| **Input** | d0 trade/signal CSVs from `twap_batch.py` |
+| **Output** | `collection_blocks_d{n}.csv` - merged intervals (type, start_block, end_block) |
+| | `collection_summary_d{n}.csv` - per-quarter block counts by type |
+| **Block types** | trade (entry+exit), signal (entry), threshold (full range, lowest threshold per window) |
+| **Delay expansion** | d_n extends each interval end by +n blocks, then re-merges |
+| **Key finding** | Mainnet: ~3.27M combined blocks at d0, threshold ranges dominate (~99.9%) |
+
+### 2.15 Regime Analysis
 Classifies market regimes based on mean-reversion speed.
 
 | | |
@@ -219,7 +236,7 @@ Classifies market regimes based on mean-reversion speed.
 | | `regime_recommendations.csv` - regime-based trading recommendations |
 | **Regimes** | Fast (<500 blocks), Normal (500-1500), Slow (>1500) |
 
-### 2.15 Address Activity Analysis
+### 2.16 Address Activity Analysis
 Scans specific addresses for wstETH/ETH trading patterns and cross-references with ratio percentiles.
 
 | | |

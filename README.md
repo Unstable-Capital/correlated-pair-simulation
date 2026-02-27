@@ -51,7 +51,7 @@ python 2_exploratory/opportunity_duration/analyze_opportunity_duration.py
 python 2_exploratory/execution_price_analysis/analyze_execution_price.py
 python 2_exploratory/execution_price_analysis/analyze_signal_reversion.py
 python 2_exploratory/execution_price_analysis/analyze_capture_missed_block_last.py
-python 2_exploratory/twap_mean_reversion/ratio_twap_trading_analysis.py
+python 2_exploratory/twap_mean_reversion/twap_core.py
 ```
 
 Strategy simulation (requires minute-level aggregated data):
