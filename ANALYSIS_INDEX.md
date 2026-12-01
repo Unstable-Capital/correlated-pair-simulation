@@ -2,7 +2,7 @@
 
 Complete index of all analyses in this repository for wstETH/ETH mean-reversion trading.
 
-See [AnalysisStandard.md](AnalysisStandard.md) for methodology conventions (TWAP calculation, signal levels, execution pricing).
+See [ANALYSIS_STANDARD.md](ANALYSIS_STANDARD.md) for methodology conventions (TWAP calculation, signal levels, execution pricing).
 
 ---
 
